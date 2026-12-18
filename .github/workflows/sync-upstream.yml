@@ -17,9 +17,24 @@ jobs:
           fetch-depth: 0
       - name: Merge upstream main
         run: |
+          set -e
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/ldjx7/multi-agent-account-manager.git
           git fetch upstream main
-          git merge --no-edit upstream/main
+          LOCAL=$(git rev-parse HEAD)
+          git merge --no-ff --no-edit upstream/main
+          # GITHUB_TOKEN 是 GitHub App 凭证，没有 workflows 权限，
+          # 推送范围内任何改动 .github/workflows 的提交都会被 GitHub 拒绝：
+          # refusing to allow a GitHub App to create or update workflow ...
+          # 所以合并后把该目录还原成同步前本地 main 的版本（含本仓库专有的
+          # sync-upstream.yml），并 amend 进合并提交，保证被推送的提交不含
+          # workflow 变更；合并提交的双父历史仍保留，上游后续提交可正常同步。
+          if ! git diff --quiet "$LOCAL" HEAD -- .github/workflows; then
+            echo "::notice::上游改动了 .github/workflows，保留本仓库版本"
+            git rm -rf --ignore-unmatch .github/workflows >/dev/null
+            git checkout "$LOCAL" -- .github/workflows
+            git add -A
+            git commit --amend --no-edit
+          fi
           git push origin HEAD:main
