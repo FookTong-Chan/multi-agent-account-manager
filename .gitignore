@@ -25,3 +25,9 @@ src-tauri/binaries
 qq-support-bot/
 sync-server/target
 sync-server/data
+.workbuddy/
+.pro-overlay/
+src-tauri/src/extensions_local/
+src-tauri/capabilities/extensions-local.json
+src-tauri/tauri.desktop.pro.conf.json
+src/extensions/local/

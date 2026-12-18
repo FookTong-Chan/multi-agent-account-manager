@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+mod database;
+pub use database::{AccountStorage, MessageWrites};
 pub const STORE_VERSION: u32 = 2;
 
 fn default_true() -> bool {
@@ -16,6 +18,26 @@ fn default_true() -> bool {
 
 fn default_relay_hops() -> u8 {
   2
+}
+
+fn default_relay_max_revisits() -> u8 {
+  3
+}
+
+pub const MAX_GROUP_RELAY_HOPS: u8 = 15;
+pub const BUILTIN_BRAIN_AGENT_ID: &str = "00000000-0000-4000-8000-000000000b01";
+pub const MOBILE_BRAIN_AGENT_ID: &str = "00000000-0000-4000-8000-000000000b02";
+
+pub fn local_brain_channel_uuid() -> &'static str {
+  if cfg!(mobile) {
+    MOBILE_BRAIN_AGENT_ID
+  } else {
+    BUILTIN_BRAIN_AGENT_ID
+  }
+}
+
+pub fn is_local_brain_channel_key(key: &AccountKey) -> bool {
+  key.provider_id.is_api() && key.uuid == local_brain_channel_uuid()
 }
 
 fn default_silent_sync_interval_mins() -> u16 {
@@ -81,6 +103,8 @@ pub struct WebDavConfig {
   #[serde(default)]
   pub auto_include_proxy: bool,
   #[serde(default)]
+  pub auto_include_full_config: bool,
+  #[serde(default)]
   pub sync_passphrase: String,
   #[serde(default)]
   pub last_sync_at_ms: u64,
@@ -92,6 +116,12 @@ pub struct WebDavConfig {
 
 impl WebDavConfig {
   pub fn ensure_device_id(&mut self) -> String {
+    if let Some(hw_id) = crate::self_hosted_sync::stable_hardware_device_id() {
+      if self.sync_device_id != hw_id {
+        self.sync_device_id = hw_id.clone();
+      }
+      return hw_id;
+    }
     let clean = self.sync_device_id.trim();
     if clean.len() >= 8 {
       let id = clean.to_string();
@@ -127,6 +157,7 @@ impl Default for WebDavConfig {
       auto_pull_on_resume: true,
       auto_push_interval_mins: default_auto_push_interval_mins(),
       auto_include_proxy: false,
+      auto_include_full_config: false,
       sync_passphrase: String::new(),
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
@@ -225,6 +256,18 @@ fn default_ui_zoom_percent() -> u16 {
 
 fn default_reply_sound_volume() -> u8 {
   85
+}
+
+fn default_translation_engine() -> String {
+  "free".to_string()
+}
+
+fn default_translation_target_lang() -> String {
+  "zh-CN".to_string()
+}
+
+fn default_translation_secondary_lang() -> String {
+  "en".to_string()
 }
 
 pub const DEFAULT_BROWSER_BRIDGE_PORT: u16 = 17865;
@@ -422,8 +465,12 @@ pub struct ComputerUseSettings {
   pub app_allowlist: Vec<String>,
   #[serde(default)]
   pub allow_remote_control: bool,
+  #[serde(default)]
+  pub serialize_shell_and_file: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub local_brain_agent_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub local_brain_agent_keys: Vec<String>,
 }
 
 impl Default for ComputerUseSettings {
@@ -435,9 +482,40 @@ impl Default for ComputerUseSettings {
       app_blocklist: default_computer_use_blocklist(),
       app_allowlist: Vec::new(),
       allow_remote_control: false,
+      serialize_shell_and_file: false,
       local_brain_agent_id: None,
+      local_brain_agent_keys: Vec::new(),
     }
   }
+}
+
+pub fn normalize_local_brain_agent_keys(raw: &[String]) -> Vec<String> {
+  let mut seen = HashSet::new();
+  let mut out = Vec::new();
+  for item in raw {
+    let trimmed = item.trim();
+    let Some((prefix, id)) = trimmed.split_once(':') else {
+      continue;
+    };
+    let clean_prefix = prefix.trim();
+    let clean_id = id.trim();
+    if clean_id.is_empty()
+      || (!matches!(
+        clean_prefix,
+        "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "api" | "cli"
+      ) && crate::providers::ProviderId::parse(clean_prefix).is_none())
+    {
+      continue;
+    }
+    let key = format!("{clean_prefix}:{clean_id}");
+    if seen.insert(key.clone()) {
+      out.push(key);
+      if out.len() >= 30 {
+        break;
+      }
+    }
+  }
+  out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +532,90 @@ pub struct RemoteHostPresence {
 
 pub fn default_local_mcp_port() -> u16 {
   19732
+}
+
+pub fn default_local_gateway_port() -> u16 {
+  19735
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayRoutingStrategy {
+  #[default]
+  RoundRobin,
+  Failover,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalGatewayPool {
+  pub id: String,
+  pub name: String,
+  pub model_alias: String,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub strategy: GatewayRoutingStrategy,
+  #[serde(default)]
+  pub account_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalGatewayConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default = "default_local_gateway_port")]
+  pub port: u16,
+  #[serde(default)]
+  pub allow_lan: bool,
+  #[serde(default)]
+  pub api_key: String,
+  #[serde(default)]
+  pub pools: Vec<LocalGatewayPool>,
+}
+
+impl Default for LocalGatewayConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      port: default_local_gateway_port(),
+      allow_lan: false,
+      api_key: String::new(),
+      pools: Vec::new(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalGatewayStatus {
+  pub supported: bool,
+  pub enabled: bool,
+  pub running: bool,
+  pub port: u16,
+  pub allow_lan: bool,
+  pub api_key: String,
+  pub base_url: String,
+  #[serde(default)]
+  pub lan_urls: Vec<String>,
+  pub active_pools: usize,
+  pub total_requests: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalGatewayPoolTestResult {
+  pub ok: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub account_label: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_preview: Option<String>,
+  pub latency_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -533,11 +695,54 @@ pub struct McpToolTestResult {
   pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateTextResult {
+  pub translated_text: String,
+  pub engine: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub account_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAccountCookieItem {
+  #[serde(default)]
+  pub alias: Option<String>,
+  pub raw_cookies: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchImportAccountItemResult {
+  pub index: usize,
+  pub alias: String,
+  pub ok: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub uuid: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchImportAccountsResult {
+  pub snapshot: crate::ManagerSnapshot,
+  pub total: usize,
+  pub succeeded: usize,
+  pub failed: usize,
+  pub results: Vec<BatchImportAccountItemResult>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
   #[serde(default = "default_true")]
   pub minimize_to_tray: bool,
+  #[serde(default)]
+  pub prevent_sleep: bool,
+  #[serde(default = "default_true")]
+  pub telemetry_enabled: bool,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -586,14 +791,26 @@ pub struct AppSettings {
   pub mcp_servers: Vec<McpServerConfig>,
   #[serde(default)]
   pub local_mcp: LocalMcpServerConfig,
+  #[serde(default)]
+  pub local_gateway: LocalGatewayConfig,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub provider_order: Vec<String>,
+  #[serde(default = "default_translation_engine")]
+  pub translation_engine: String,
+  #[serde(default = "default_translation_target_lang")]
+  pub translation_target_lang: String,
+  #[serde(default = "default_translation_secondary_lang")]
+  pub translation_secondary_lang: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub translation_muse_uuids: Vec<String>,
 }
 
 impl Default for AppSettings {
   fn default() -> Self {
     Self {
       minimize_to_tray: true,
+      prevent_sleep: false,
+      telemetry_enabled: true,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
@@ -618,7 +835,12 @@ impl Default for AppSettings {
       im_channels: Vec::new(),
       mcp_servers: Vec::new(),
       local_mcp: LocalMcpServerConfig::default(),
+      local_gateway: LocalGatewayConfig::default(),
       provider_order: Vec::new(),
+      translation_engine: default_translation_engine(),
+      translation_target_lang: default_translation_target_lang(),
+      translation_secondary_lang: default_translation_secondary_lang(),
+      translation_muse_uuids: Vec::new(),
     }
   }
 }
@@ -810,6 +1032,163 @@ pub struct GroupMemberRole {
   pub role: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cue_agent_uid: Option<String>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub work_note: String,
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub work_note_updated_at_ms: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+  *v == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTaskCardStatus {
+  Todo,
+  #[default]
+  InProgress,
+  Blocked,
+  Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDeliverable {
+  pub id: String,
+  #[serde(default)]
+  pub kind: String,
+  #[serde(default)]
+  pub label: String,
+  #[serde(default)]
+  pub path_or_url: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub from_member: Option<AccountKey>,
+  #[serde(default)]
+  pub from_name: String,
+  #[serde(default)]
+  pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupTaskCard {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub status: GroupTaskCardStatus,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub root_user_msg_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub current_owner: Option<AccountKey>,
+  #[serde(default)]
+  pub current_owner_name: String,
+  #[serde(default)]
+  pub step_label: String,
+  #[serde(default)]
+  pub hop_count: u8,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub template_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub template_step_index: Option<u8>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deliverables: Vec<TaskDeliverable>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_nudged_at_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub escalated_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRelayTemplateStep {
+  pub member: AccountKey,
+  #[serde(default)]
+  pub stage_prompt: String,
+  #[serde(default)]
+  pub expected_deliverable: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRelayTemplate {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub steps: Vec<GroupRelayTemplateStep>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+fn default_stall_mins() -> u32 {
+  30
+}
+
+fn default_dnd_start() -> String {
+  "23:00".to_string()
+}
+
+fn default_dnd_end() -> String {
+  "08:00".to_string()
+}
+
+fn default_daily_report_time() -> String {
+  "20:00".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAutomationConfig {
+  #[serde(default)]
+  pub stall_remind_enabled: bool,
+  #[serde(default = "default_stall_mins")]
+  pub stall_remind_mins: u32,
+  #[serde(default = "default_stall_mins")]
+  pub stall_escalate_mins: u32,
+  #[serde(default)]
+  pub dnd_enabled: bool,
+  #[serde(default = "default_dnd_start")]
+  pub dnd_start: String,
+  #[serde(default = "default_dnd_end")]
+  pub dnd_end: String,
+  #[serde(default)]
+  pub daily_report_enabled: bool,
+  #[serde(default = "default_daily_report_time")]
+  pub daily_report_time: String,
+  #[serde(default)]
+  pub daily_report_use_brain: bool,
+  #[serde(default)]
+  pub daily_report_push_im: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_daily_report_date: Option<String>,
+}
+
+impl Default for GroupAutomationConfig {
+  fn default() -> Self {
+    Self {
+      stall_remind_enabled: false,
+      stall_remind_mins: default_stall_mins(),
+      stall_escalate_mins: default_stall_mins(),
+      dnd_enabled: false,
+      dnd_start: default_dnd_start(),
+      dnd_end: default_dnd_end(),
+      daily_report_enabled: false,
+      daily_report_time: default_daily_report_time(),
+      daily_report_use_brain: false,
+      daily_report_push_im: false,
+      last_daily_report_date: None,
+    }
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1021,6 +1400,77 @@ pub struct AiNoteActionRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GroupAttachment {
+  pub filename: String,
+  pub mime_type: String,
+  pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupTaskKind {
+  #[default]
+  Reply,
+  A2aRelay,
+  CommanderPlan,
+  CommanderWorker,
+  CommanderSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupReplyTask {
+  pub user_msg_id: String,
+  pub prompt: String,
+  #[serde(default)]
+  pub kind: GroupTaskKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub instruction: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub fallback_instruction: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub attachment: Option<GroupAttachment>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dot_receipt: Option<crate::protocol_dot::DotFollowupMeta>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub submitted_prompt: Option<String>,
+  #[serde(default)]
+  pub submission_unconfirmed: bool,
+  #[serde(default)]
+  pub await_dispatch: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub commander_round_limit: Option<u8>,
+  #[serde(default)]
+  pub has_dispatch: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub worker_label: Option<(String, String)>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub task_card_id: Option<String>,
+}
+
+impl GroupReplyTask {
+  pub fn new(user_msg_id: &str, prompt: &str, kind: GroupTaskKind) -> Self {
+    Self {
+      user_msg_id: user_msg_id.to_string(),
+      prompt: prompt.to_string(),
+      kind,
+      instruction: None,
+      fallback_instruction: None,
+      attachment: None,
+      dot_receipt: None,
+      submitted_prompt: None,
+      submission_unconfirmed: false,
+      await_dispatch: false,
+      commander_round_limit: None,
+      has_dispatch: false,
+      worker_label: None,
+      task_card_id: None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupChatMessage {
   pub id: String,
   pub role: String,
@@ -1054,6 +1504,8 @@ pub struct GroupChatMessage {
   pub note_actions: Vec<AiNoteActionRecord>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub reply_to_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub task: Option<Box<GroupReplyTask>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,6 +1535,16 @@ pub struct GroupChatRecord {
   pub thread_bindings: Vec<GroupThreadBinding>,
   #[serde(default = "default_true")]
   pub cross_member_context: bool,
+  #[serde(default = "default_true")]
+  pub allow_relay_return: bool,
+  #[serde(default = "default_relay_max_revisits")]
+  pub max_revisits_per_member: u8,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub task_cards: Vec<GroupTaskCard>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub relay_templates: Vec<GroupRelayTemplate>,
+  #[serde(default)]
+  pub automation: GroupAutomationConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1191,7 +1653,77 @@ pub struct CueDirectChatRecord {
   pub messages: Vec<GroupChatMessage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAccountSession {
+  #[serde(default)]
+  pub server_url: String,
+  #[serde(default)]
+  pub user_id: String,
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub access_token: String,
+  #[serde(default)]
+  pub device_id: String,
+  #[serde(default)]
+  pub plan: String,
+  #[serde(default)]
+  pub plan_expires_at_ms: u64,
+  #[serde(default)]
+  pub max_devices: u32,
+  #[serde(default)]
+  pub logged_in_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAccountSnapshot {
+  pub logged_in: bool,
+  pub server_url: String,
+  pub user_id: String,
+  pub username: String,
+  pub device_id: String,
+  pub plan: String,
+  pub plan_expires_at_ms: u64,
+  pub max_devices: u32,
+  pub logged_in_at_ms: u64,
+  pub is_official: bool,
+}
+
+impl CloudAccountSession {
+  pub fn is_logged_in(&self) -> bool {
+    !self.server_url.trim().is_empty() && !self.access_token.trim().is_empty()
+  }
+
+  pub fn to_snapshot(&self, official_url: Option<&str>) -> CloudAccountSnapshot {
+    let logged_in = self.is_logged_in();
+    let is_official = logged_in
+      && official_url.is_some_and(|off| crate::self_hosted_sync::same_server_origin(&self.server_url, off));
+    CloudAccountSnapshot {
+      logged_in,
+      server_url: self.server_url.clone(),
+      user_id: self.user_id.clone(),
+      username: self.username.clone(),
+      device_id: self.device_id.clone(),
+      plan: if logged_in {
+        if self.plan.trim().is_empty() {
+          "free".to_string()
+        } else {
+          self.plan.clone()
+        }
+      } else {
+        String::new()
+      },
+      plan_expires_at_ms: if logged_in { self.plan_expires_at_ms } else { 0 },
+      max_devices: if logged_in { self.max_devices } else { 0 },
+      logged_in_at_ms: if logged_in { self.logged_in_at_ms } else { 0 },
+      is_official,
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountsStoreFile {
   pub version: u32,
@@ -1213,6 +1745,8 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub notes: Vec<NoteRecord>,
   #[serde(default)]
+  pub cloud_account: CloudAccountSession,
+  #[serde(default)]
   pub settings: AppSettings,
 }
 
@@ -1230,12 +1764,14 @@ impl Default for AccountsStoreFile {
       custom_providers: Vec::new(),
       prompt_templates: default_prompt_templates(),
       notes: Vec::new(),
+      cloud_account: CloudAccountSession::default(),
       settings: AppSettings::default(),
     }
   }
 }
 
 pub struct LoadedAccountsStore {
+  pub storage: AccountStorage,
   pub store: AccountsStoreFile,
   pub conflicts: Vec<ConflictItem>,
   pub startup_notice: Option<String>,
@@ -1349,7 +1885,8 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
   Some(AccountKey { provider_id, uuid })
 }
 
-fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> {
+fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(AccountsStoreFile, bool), String> {
+  let root = root.borrow();
   let obj = root
     .as_object()
     .ok_or_else(|| "accounts.json 根节点不是对象".to_string())?;
@@ -1552,11 +2089,15 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let lightweight_chat = item_obj
-        .get("lightweightChat")
-        .or_else(|| item_obj.get("lightweight_chat"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+      let lightweight_chat = if provider_id.is_dot() || provider_id.is_gemini() {
+        true
+      } else {
+        item_obj
+          .get("lightweightChat")
+          .or_else(|| item_obj.get("lightweight_chat"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false)
+      };
       if cookie_expires_at_ms.is_some() {
         cookie_session_only = false;
       }
@@ -1693,6 +2234,20 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     {
       settings.minimize_to_tray = minimize;
     }
+    if let Some(prevent_sleep) = settings_obj
+      .get("preventSleep")
+      .or_else(|| settings_obj.get("prevent_sleep"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.prevent_sleep = prevent_sleep;
+    }
+    if let Some(telemetry_enabled) = settings_obj
+      .get("telemetryEnabled")
+      .or_else(|| settings_obj.get("telemetry_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.telemetry_enabled = telemetry_enabled;
+    }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
       .or_else(|| settings_obj.get("global_shortcut"))
@@ -1811,6 +2366,45 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.ai_note_access_enabled = ai_notes;
+    }
+    if let Some(eng) = settings_obj
+      .get("translationEngine")
+      .or_else(|| settings_obj.get("translation_engine"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| matches!(*s, "free" | "muse_side_chat" | "brain"))
+    {
+      settings.translation_engine = eng.to_string();
+    }
+    if let Some(lang) = settings_obj
+      .get("translationTargetLang")
+      .or_else(|| settings_obj.get("translation_target_lang"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      settings.translation_target_lang = lang.chars().take(24).collect();
+    }
+    if let Some(lang2) = settings_obj
+      .get("translationSecondaryLang")
+      .or_else(|| settings_obj.get("translation_secondary_lang"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      settings.translation_secondary_lang = lang2.chars().take(24).collect();
+    }
+    if let Some(arr) = settings_obj
+      .get("translationMuseUuids")
+      .or_else(|| settings_obj.get("translation_muse_uuids"))
+      .and_then(|v| v.as_array())
+    {
+      settings.translation_muse_uuids = arr
+        .iter()
+        .filter_map(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     }
     if let Some(relay_val) = settings_obj
       .get("relayProxy")
@@ -1943,6 +2537,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         settings.webdav.auto_include_proxy = v;
       }
       if let Some(v) = webdav_obj
+        .get("autoIncludeFullConfig")
+        .or_else(|| webdav_obj.get("auto_include_full_config"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.auto_include_full_config = v;
+      }
+      if let Some(v) = webdav_obj
         .get("syncPassphrase")
         .or_else(|| webdav_obj.get("sync_passphrase"))
         .and_then(|v| v.as_str())
@@ -2026,6 +2627,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           .local_brain_agent_id
           .as_deref()
           .and_then(normalize_uuid);
+        settings.computer_use.local_brain_agent_keys =
+          normalize_local_brain_agent_keys(&settings.computer_use.local_brain_agent_keys);
       }
     }
     if let Some(mcp_arr) = settings_obj
@@ -2059,6 +2662,37 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         }
         parsed_lm.token = parsed_lm.token.trim().to_string();
         settings.local_mcp = parsed_lm;
+      }
+    }
+    if let Some(gw_val) = settings_obj
+      .get("localGateway")
+      .or_else(|| settings_obj.get("local_gateway"))
+    {
+      if let Ok(mut parsed_gw) = serde_json::from_value::<LocalGatewayConfig>(gw_val.clone()) {
+        if parsed_gw.port < 1024 {
+          parsed_gw.port = default_local_gateway_port();
+        }
+        parsed_gw.api_key = parsed_gw.api_key.trim().to_string();
+        let mut seen_pool_ids = HashSet::new();
+        parsed_gw.pools.retain_mut(|pool| {
+          pool.id = pool.id.trim().to_string();
+          pool.name = pool.name.trim().to_string();
+          pool.model_alias = pool.model_alias.trim().to_string();
+          if pool.id.is_empty() || pool.model_alias.is_empty() || !seen_pool_ids.insert(pool.id.clone()) {
+            dirty = true;
+            return false;
+          }
+          if pool.name.is_empty() {
+            pool.name = pool.model_alias.clone();
+          }
+          let mut seen_keys = HashSet::new();
+          pool.account_keys.retain(|k| {
+            let clean = k.trim().to_string();
+            !clean.is_empty() && seen_keys.insert(clean)
+          });
+          true
+        });
+        settings.local_gateway = parsed_gw;
       }
     }
     if let Some(im_arr) = settings_obj
@@ -2366,10 +3000,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty());
+          let mut task = msg_obj
+            .get("task")
+            .and_then(|value| serde_json::from_value::<Box<GroupReplyTask>>(value.clone()).ok());
           let status = match raw_status {
             GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
               dirty = true;
-              if content.trim().is_empty() {
+              if let Some(task) = task.as_mut() {
+                task.submission_unconfirmed |= raw_status == GroupReplyStatus::Streaming;
+                error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+                GroupReplyStatus::Error
+              } else if content.trim().is_empty() {
                 error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
                 GroupReplyStatus::Error
               } else {
@@ -2475,15 +3116,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             remote_id,
             note_actions,
             reply_to_id,
+            task,
           });
         }
       }
-      if messages.len() > 120 {
-        let excess = messages.len() - 120;
-        messages.drain(..excess);
-        dirty = true;
-      }
-
       let shared_context: String = item_obj
         .get("sharedContext")
         .or_else(|| item_obj.get("shared_context"))
@@ -2588,11 +3224,24 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-          if !role_str.is_empty() || cue_agent_uid.is_some() {
+          let work_note: String = r_obj
+            .get("workNote")
+            .or_else(|| r_obj.get("work_note"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().chars().take(4000).collect())
+            .unwrap_or_default();
+          let work_note_updated_at_ms = r_obj
+            .get("workNoteUpdatedAtMs")
+            .or_else(|| r_obj.get("work_note_updated_at_ms"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+          if !role_str.is_empty() || cue_agent_uid.is_some() || !work_note.is_empty() {
             member_roles.push(GroupMemberRole {
               member: m_key,
               role: role_str,
               cue_agent_uid,
+              work_note,
+              work_note_updated_at_ms,
             });
           }
         }
@@ -2607,7 +3256,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .get("maxRelayHops")
         .or_else(|| item_obj.get("max_relay_hops"))
         .and_then(|v| v.as_u64())
-        .map(|n| n.clamp(1, 3) as u8)
+        .map(|n| n.clamp(1, MAX_GROUP_RELAY_HOPS as u64) as u8)
         .unwrap_or_else(default_relay_hops);
       let commander = item_obj
         .get("commander")
@@ -2673,6 +3322,43 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("cross_member_context"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+      let allow_relay_return = item_obj
+        .get("allowRelayReturn")
+        .or_else(|| item_obj.get("allow_relay_return"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+      let max_revisits_per_member = item_obj
+        .get("maxRevisitsPerMember")
+        .or_else(|| item_obj.get("max_revisits_per_member"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 10) as u8)
+        .unwrap_or_else(default_relay_max_revisits);
+      let task_cards = item_obj
+        .get("taskCards")
+        .or_else(|| item_obj.get("task_cards"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+          arr
+            .iter()
+            .filter_map(|item| serde_json::from_value::<GroupTaskCard>(item.clone()).ok())
+            .collect()
+        })
+        .unwrap_or_default();
+      let relay_templates = item_obj
+        .get("relayTemplates")
+        .or_else(|| item_obj.get("relay_templates"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+          arr
+            .iter()
+            .filter_map(|item| serde_json::from_value::<GroupRelayTemplate>(item.clone()).ok())
+            .collect()
+        })
+        .unwrap_or_default();
+      let automation = item_obj
+        .get("automation")
+        .and_then(|v| serde_json::from_value::<GroupAutomationConfig>(v.clone()).ok())
+        .unwrap_or_default();
 
       group_chats.push(GroupChatRecord {
         id,
@@ -2688,6 +3374,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         commander,
         thread_bindings,
         cross_member_context,
+        allow_relay_return,
+        max_revisits_per_member,
+        task_cards,
+        relay_templates,
+        automation,
       });
     }
   }
@@ -2735,11 +3426,6 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         msg.error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
         msg.status = GroupReplyStatus::Error;
       }
-    }
-    if chat.messages.len() > 80 {
-      let excess = chat.messages.len() - 80;
-      chat.messages.drain(..excess);
-      dirty = true;
     }
     for topic in &mut chat.archived_topics {
       for msg in &mut topic.messages {
@@ -2809,6 +3495,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       custom_providers,
       prompt_templates,
       notes,
+      cloud_account: CloudAccountSession::default(),
       settings,
     },
     dirty,
@@ -2842,73 +3529,88 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   })
 }
 
-pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
-  if !path.exists() {
-    return LoadedAccountsStore {
-      store: AccountsStoreFile::default(),
-      conflicts: Vec::new(),
-      startup_notice: None,
+fn read_legacy(path: &Path) -> Result<AccountsStoreFile, String> {
+  let bytes = fs::read(path).map_err(|error| format!("读取旧账号文件失败：{error}"))?;
+  let raw: Value = serde_json::from_slice(&bytes).map_err(|error| format!("旧账号文件格式错误：{error}"))?;
+  drop(bytes);
+  let version = raw.get("version").map_or(Some(1), Value::as_u64)
+    .ok_or_else(|| "旧账号文件版本无效".to_string())?;
+  if version > u64::from(STORE_VERSION) || !raw.get("accounts").is_some_and(Value::is_array) {
+    return Err("旧账号文件版本或账号列表无效".to_string());
+  }
+  let uses_legacy_keys = |value: &Value| value.as_object().is_some_and(|obj| {
+    obj.keys().any(|name| name.contains('_'))
+  });
+  if version == u64::from(STORE_VERSION) && !uses_legacy_keys(&raw)
+    && !raw.get("settings").is_some_and(uses_legacy_keys)
+    && !raw["accounts"].as_array().is_some_and(|items| items.iter().any(uses_legacy_keys))
+    && raw.get("lastOpened").is_none()
+  {
+    if let Ok(store) = AccountsStoreFile::deserialize(&raw) {
+      if store.accounts.iter().all(|account| {
+        normalize_uuid(&account.uuid).as_ref() == Some(&account.uuid)
+          && ProviderId::parse(account.provider_id.as_str()).as_ref() == Some(&account.provider_id)
+      }) {
+        validate_legacy_counts(&raw, &store)?;
+        return Ok(store);
+      }
+    }
+  }
+  let (store, _) = migrate_from_value(&raw)?;
+  validate_legacy_counts(&raw, &store)?;
+  Ok(store)
+}
+
+fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), String> {
+  fn checked<'a>(raw: &'a Value, field: &str, alias: &str, count: usize) -> Result<&'a [Value], String> {
+    let Some(records) = raw.get(field).or_else(|| raw.get(alias)) else {
+      return Ok(&[]);
     };
+    records.as_array().filter(|items| items.len() == count).map(Vec::as_slice)
+      .ok_or_else(|| format!("旧数据 {field} 条数校验失败"))
   }
 
-  let raw = match fs::read_to_string(path) {
-    Ok(content) => content,
-    Err(err) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("读取 accounts.json 失败，已回退管理页: {err}")),
-      };
+  for (field, alias, count) in [
+    ("accounts", "accounts", store.accounts.len()),
+    ("externalAgents", "external_agents", store.external_agents.len()),
+    ("customProviders", "custom_providers", store.custom_providers.len()),
+    ("notes", "notes", store.notes.len()),
+    ("promptTemplates", "prompt_templates", store.prompt_templates.len()),
+  ] {
+    checked(raw, field, alias, count)?;
+  }
+  let groups = checked(raw, "groupChats", "group_chats", store.group_chats.len())?;
+  for (item, group) in groups.iter().zip(&store.group_chats) {
+    let messages = checked(item, "messages", "messages", group.messages.len())?;
+    for (entry, message) in messages.iter().zip(&group.messages) {
+      if entry.get("task").is_some_and(|task| !task.is_null()) && message.task.is_none() {
+        return Err("旧数据群聊任务校验失败".to_string());
+      }
     }
-  };
-
-  let parsed: Value = match serde_json::from_str(&raw) {
-    Ok(v) => v,
-    Err(_) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some("本地 accounts.json 配置损坏，已回退管理页".to_string()),
-      };
+  }
+  let chats = checked(raw, "cueDirectChats", "cue_direct_chats", store.cue_direct_chats.len())?;
+  for (item, chat) in chats.iter().zip(&store.cue_direct_chats) {
+    checked(item, "messages", "messages", chat.messages.len())?;
+    let topics = checked(item, "archivedTopics", "archived_topics", chat.archived_topics.len())?;
+    for (entry, topic) in topics.iter().zip(&chat.archived_topics) {
+      checked(entry, "messages", "messages", topic.messages.len())?;
     }
-  };
+  }
+  let pools = checked(raw, "proxyPools", "proxy_pools", store.proxy_pools.len())?;
+  for (item, pool) in pools.iter().zip(&store.proxy_pools) {
+    checked(item, "subscriptionNodes", "subscription_nodes", pool.subscription_nodes.len())?;
+  }
+  Ok(())
+}
 
-  let (mut store, migrated) = match migrate_from_value(parsed) {
-    Ok(res) => res,
-    Err(reason) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("解析 accounts.json 失败（{reason}），已回退管理页")),
-      };
-    }
-  };
-
+pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
+  let (storage, mut store, mut startup_notice) = AccountStorage::open(path);
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
-    return LoadedAccountsStore {
-      store,
-      conflicts,
-      startup_notice: Some("检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string()),
-    };
+    startup_notice = Some("检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string());
   }
-
-  if migrated {
-    if let Err(err) = save_store_atomic(path, &store) {
-      return LoadedAccountsStore {
-        store,
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("旧版 Muse 配置原子迁移写盘失败: {err}")),
-      };
-    }
-  }
-
-  LoadedAccountsStore {
-    store,
-    conflicts: Vec::new(),
-    startup_notice: None,
-  }
+  LoadedAccountsStore { storage, store, conflicts, startup_notice }
 }
 
 #[cfg(test)]
@@ -3257,7 +3959,7 @@ mod tests {
             { "providerId": "cli", "uuid": "00000000-0000-4000-8000-000000000052" }
           ],
           "workflowMode": "review",
-          "maxRelayHops": 9,
+          "maxRelayHops": 19,
           "threadBindings": [
             {
               "member": { "providerId": "muse", "uuid": "00000000-0000-4000-8000-000000000041" },
@@ -3293,7 +3995,7 @@ mod tests {
     let g = &store.group_chats[0];
     assert_eq!(g.members.len(), 3);
     assert_eq!(g.workflow_mode, GroupWorkflowMode::Review);
-    assert_eq!(g.max_relay_hops, 3);
+    assert_eq!(g.max_relay_hops, 15);
     assert_eq!(g.thread_bindings.len(), 1);
     assert_eq!(g.thread_bindings[0].thread_url, "https://muse.ai/c/thread-123");
     assert_eq!(g.messages[0].stage_label.as_deref(), Some("交叉评审"));
@@ -3695,5 +4397,122 @@ mod tests {
     assert!(!ExternalAgentRecord::is_local_only_endpoint("https://api.openai.com/v1"));
     assert!(!ExternalAgentRecord::is_local_only_endpoint("https://openrouter.ai/api/v1"));
     assert!(!ExternalAgentRecord::is_local_only_endpoint(""));
+  }
+
+  #[test]
+  fn computer_use_local_brain_agent_keys_normalization_and_roundtrip() {
+    let val = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {
+        "computerUse": {
+          "enabled": true,
+          "localBrainAgentKeys": [
+            " muse:acc-1 ",
+            "invalid:acc-x",
+            "muse:acc-1",
+            "hark:",
+            "dot:dot-2",
+            "api:ext-1",
+            "cli:cli-1",
+            "no-colon"
+          ]
+        }
+      }
+    });
+    let (store, _) = migrate_from_value(val).expect("migrate localBrainAgentKeys");
+    assert_eq!(
+      store.settings.computer_use.local_brain_agent_keys,
+      vec![
+        "muse:acc-1".to_string(),
+        "dot:dot-2".to_string(),
+        "api:ext-1".to_string(),
+        "cli:cli-1".to_string(),
+      ]
+    );
+    let ser = serde_json::to_value(&store.settings.computer_use).expect("serialize");
+    assert_eq!(
+      ser.get("localBrainAgentKeys").and_then(|v| v.as_array()).map(|a| a.len()),
+      Some(4)
+    );
+    let default_ser = serde_json::to_value(super::ComputerUseSettings::default()).expect("serialize default");
+    assert!(default_ser.get("localBrainAgentKeys").is_none());
+  }
+
+  #[test]
+  fn migrate_group_chats_keeps_valid_cards_and_templates_when_one_is_corrupt() {
+    let uid = "11111111-1111-4111-8111-111111111111";
+    let val = json!({
+      "version": STORE_VERSION,
+      "accounts": [
+        { "providerId": "muse", "uuid": uid, "alias": "M1" }
+      ],
+      "groupChats": [
+        {
+          "id": "g-1",
+          "name": "测试群",
+          "members": [{ "providerId": "muse", "uuid": uid }],
+          "taskCards": [
+            { "id": "c-ok", "title": "正常任务卡", "status": "in_progress" },
+            { "corrupt": true }
+          ],
+          "relayTemplates": [
+            {
+              "id": "t-ok",
+              "name": "正常模板",
+              "steps": [{ "member": { "providerId": "muse", "uuid": uid } }]
+            },
+            12345
+          ]
+        }
+      ]
+    });
+    let (store, _) = migrate_from_value(val).expect("migrate groupChats");
+    assert_eq!(store.group_chats.len(), 1);
+    assert_eq!(store.group_chats[0].task_cards.len(), 1);
+    assert_eq!(store.group_chats[0].task_cards[0].id, "c-ok");
+    assert_eq!(store.group_chats[0].relay_templates.len(), 1);
+    assert_eq!(store.group_chats[0].relay_templates[0].id, "t-ok");
+  }
+
+  #[test]
+  fn migrate_local_gateway_and_pools_roundtrip() {
+    let val = json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {
+        "localGateway": {
+          "enabled": true,
+          "port": 19740,
+          "allowLan": true,
+          "apiKey": "dh-gw-test-key",
+          "pools": [
+            {
+              "id": "pool-1",
+              "name": "主用协议池",
+              "modelAlias": "muse-pool",
+              "enabled": true,
+              "strategy": "round_robin",
+              "accountKeys": ["muse:11111111-1111-4111-8111-111111111111", "muse:11111111-1111-4111-8111-111111111111"]
+            },
+            {
+              "id": "",
+              "name": "无效池",
+              "modelAlias": "bad"
+            }
+          ]
+        }
+      }
+    });
+    let (store, dirty) = migrate_from_value(val).expect("migrate localGateway");
+    assert!(dirty);
+    let gw = &store.settings.local_gateway;
+    assert!(gw.enabled);
+    assert_eq!(gw.port, 19740);
+    assert!(gw.allow_lan);
+    assert_eq!(gw.api_key, "dh-gw-test-key");
+    assert_eq!(gw.pools.len(), 1);
+    assert_eq!(gw.pools[0].model_alias, "muse-pool");
+    assert_eq!(gw.pools[0].account_keys.len(), 1);
   }
 }
